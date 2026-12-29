@@ -9,7 +9,12 @@ from typing import Any
 from deckr.contracts.messages import service_address
 from deckr.services._client import DeckrServices
 from deckr.services.discovery import newest_service_descriptor
-from deckr.services.errors import ServiceUnavailable, UnsupportedServiceScope
+from deckr.services.errors import (
+    ServiceUnavailable,
+    UnsupportedServiceScope,
+    _ScopeRejected,
+    service_message_ends_service_use,
+)
 from deckr.services.messages import (
     ServiceError,
     ServiceMessageBody,
@@ -162,6 +167,11 @@ class ResourceServiceClient:
             error = reply.error or ServiceError(
                 code="scope_request_failed", message="Scope request failed"
             )
+            if (
+                reply.status == ServiceMessageStatus.REJECTED
+                and not service_message_ends_service_use(reply)
+            ):
+                raise _ScopeRejected(error.code, error.message, error.diagnostics)
             raise ServiceUnavailable(error.code, error.message, dict(error.diagnostics))
 
     def _message_from_view(self, resource: str, payload):

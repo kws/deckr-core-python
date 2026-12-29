@@ -569,6 +569,13 @@ operation, parameter and view-family names. `subscription_session` yields a
 operation and parameter, subscriber identity, request timeout and negotiation
 timeout. Domain adapters supply declarations rather than duplicate lifecycle code.
 
+A rejected replacement scope reports the provider error as `UNAVAILABLE` for
+unaccepted resources. The manager continues watching previously accepted
+resources that are still requested. It waits for the requested set to change
+or Concord authority to end before trying the rejected set again. A lost
+agreement always requires a successor. If the provider refuses to release a
+dropped resource, the manager closes the agreement to release the old scope.
+
 `AsyncSingleFlight` shares concurrent read-only lookups by key. It does not cache
 results or share command authority. Cancellation removes the pending entry under
 a shield and wakes waiters with `SharedOperationCancelled`; later calls may retry.

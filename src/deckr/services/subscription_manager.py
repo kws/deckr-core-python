@@ -9,6 +9,7 @@ import anyio
 
 from deckr.core.util.anyio import CoalescedStateBroadcaster
 from deckr.services.client import ManagedService
+from deckr.services.errors import _ScopeRejected
 from deckr.services.messages import ServiceError, ServiceMessageBody
 from deckr.services.runtime import (
     ServiceDescriptor,
@@ -88,6 +89,7 @@ class SharedResourceSubscriptionManager(Generic[ResourceT]):
         self._runner_started = False
         self._runner_done: anyio.Event | None = None
         self._active_lease: ManagedService | None = None
+        self._active_resources: frozenset[ResourceT] = frozenset()
         self._active_lease_lost: ServiceUnavailable | None = None
 
     async def open_session(
@@ -270,11 +272,11 @@ class SharedResourceSubscriptionManager(Generic[ResourceT]):
         required_resource: ResourceT | None = None,
     ) -> ManagedService | None:
         async with self._lock:
-            if self._closed:
+            if self._closed or self._active_lease_lost is not None:
                 return None
-            if (
-                required_resource is not None
-                and required_resource not in self._retained_resources_locked()
+            if required_resource is not None and (
+                required_resource not in self._active_resources
+                or required_resource not in self._retained_resources_locked()
             ):
                 return None
             return self._active_lease
@@ -317,18 +319,12 @@ class SharedResourceSubscriptionManager(Generic[ResourceT]):
                     current = await self._retained_resources()
                     if not current:
                         continue
-                    if service_unavailable_ends_service_use(exc):
-                        await self._emit_error_state(
-                            current,
-                            ServiceSubscriptionState.RECONNECTING,
-                            exc,
-                        )
-                    else:
-                        await self._emit_error_state(
-                            current,
-                            ServiceSubscriptionState.UNAVAILABLE,
-                            exc,
-                        )
+                    state = (
+                        ServiceSubscriptionState.RECONNECTING
+                        if service_unavailable_ends_service_use(exc)
+                        else ServiceSubscriptionState.UNAVAILABLE
+                    )
+                    await self._emit_error_state(current, state, exc)
                     await self._sleep_until_change(self._generation)
                 except Exception as exc:
                     current = await self._retained_resources()
@@ -344,96 +340,72 @@ class SharedResourceSubscriptionManager(Generic[ResourceT]):
                 done.set()
 
     async def _run_with_descriptor(self, descriptor: ServiceDescriptor) -> None:
-        context = self._services.use(
-            descriptor,
-            timeout_seconds=self._service_use_timeout_seconds,
-        )
-        lease = await context.__aenter__()
-        try:
-            async with self._lock:
-                self._active_lease = lease
-                self._active_lease_lost = None
-            resources = await self._retained_resources()
-            if not resources:
-                return
-            await self._apply_retained_resources(lease, resources)
-            while resources:
-                generation = await self._snapshot_generation()
-                await self._watch_until_change(lease, resources, generation)
+        async with self._services.use(
+            descriptor, timeout_seconds=self._service_use_timeout_seconds
+        ) as lease:
+            attempted: frozenset[ResourceT] = frozenset()
+            try:
+                while True:
+                    # Capture the generation before the RPC so a scope change
+                    # during the request wakes even a rejected subscription.
+                    async with self._lock:
+                        if self._active_lease_lost is not None:
+                            raise self._active_lease_lost
+                        generation = self._generation
+                        requested = self._retained_resources_locked()
+                        self._active_lease = lease
+                    if requested != attempted:
+                        added = requested - attempted
+                        if attempted and added:
+                            await self._emit_state(
+                                added, ServiceSubscriptionState.PENDING
+                            )
+                        accepted = await self._apply_scope(lease, requested)
+                        async with self._lock:
+                            self._active_resources = accepted
+                        attempted = requested
+                    if not requested:
+                        return
+                    await self._watch_until_change(
+                        lease, self._active_resources, generation
+                    )
+            finally:
                 async with self._lock:
-                    closed = self._closed
-                    lease_lost = self._active_lease_lost
-                    self._active_lease_lost = None
-                if closed:
-                    if lease_lost is None:
-                        await self._clear_retained_resources(lease, resources)
-                    return
-                if lease_lost is not None:
-                    raise lease_lost
-                updated = await self._retained_resources()
-                removed = resources.difference(updated)
-                added = updated.difference(resources)
-                if added:
-                    await self._emit_state(added, ServiceSubscriptionState.PENDING)
-                await self._apply_retained_resource_change(
-                    lease,
-                    previous=resources,
-                    updated=updated,
-                    removed=removed,
-                    added=added,
-                )
-                if not updated:
-                    return
-                resources = updated
-        finally:
-            async with self._lock:
-                if self._active_lease is lease:
                     self._active_lease = None
+                    self._active_resources = frozenset()
                     self._active_lease_lost = None
-            await context.__aexit__(None, None, None)
 
-    async def _apply_retained_resources(
-        self,
-        lease: ManagedService,
-        resources: frozenset[ResourceT],
-    ) -> None:
+    async def _apply_scope(
+        self, lease: ManagedService, requested: frozenset[ResourceT]
+    ) -> frozenset[ResourceT]:
+        previous = self._active_resources
+        if requested == previous:
+            return previous
         if self._set_resources is not None:
-            await self._set_resources(lease, resources)
-            return
-        assert self._ensure_resources is not None
-        await self._ensure_resources(lease, resources)
-
-    async def _apply_retained_resource_change(
-        self,
-        lease: ManagedService,
-        *,
-        previous: frozenset[ResourceT],
-        updated: frozenset[ResourceT],
-        removed: frozenset[ResourceT],
-        added: frozenset[ResourceT],
-    ) -> None:
-        if self._set_resources is not None:
-            if updated != previous:
-                await self._set_resources(lease, updated)
-            return
+            try:
+                await self._set_resources(lease, requested)
+            except _ScopeRejected as exc:
+                # A rejected replacement didn't change the provider's scope.
+                # Release dropped resources and keep watching accepted ones.
+                retained = previous & requested
+                if retained == requested:
+                    # The provider refused a removal. Close the agreement to
+                    # release the old scope instead of repeating that request.
+                    raise
+                if retained != previous:
+                    await self._set_resources(lease, retained)
+                await self._emit_error_state(
+                    requested - retained, ServiceSubscriptionState.UNAVAILABLE, exc
+                )
+                return retained
+            return requested
+        removed = previous - requested
         if removed and self._release_resources is not None:
             await self._release_resources(lease, removed)
-        if added:
+        if requested - previous:
             assert self._ensure_resources is not None
-            await self._ensure_resources(lease, updated)
-
-    async def _clear_retained_resources(
-        self,
-        lease: ManagedService,
-        resources: frozenset[ResourceT],
-    ) -> None:
-        if not resources:
-            return
-        if self._set_resources is not None:
-            await self._set_resources(lease, frozenset())
-            return
-        if self._release_resources is not None:
-            await self._release_resources(lease, resources)
+            await self._ensure_resources(lease, requested)
+        return requested
 
     async def _watch_until_change(
         self,
@@ -528,10 +500,6 @@ class SharedResourceSubscriptionManager(Generic[ResourceT]):
     async def _sleep_until_change(self, generation: int) -> None:
         with anyio.move_on_after(_RECONNECT_DELAY_SECONDS):
             await self._wait_for_change_after(generation)
-
-    async def _snapshot_generation(self) -> int:
-        async with self._lock:
-            return self._generation
 
     async def _retained_resources(self) -> frozenset[ResourceT]:
         async with self._lock:

@@ -61,6 +61,10 @@ class ServiceUnavailable(Exception):
         self.diagnostics = dict(diagnostics or {})
 
 
+class _ScopeRejected(ServiceUnavailable):
+    """A provider declined the requested resource set under a valid agreement."""
+
+
 class UnsupportedServiceScope(ValueError):
     pass
 

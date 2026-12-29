@@ -11,6 +11,7 @@ import pytest
 
 from deckr.contracts.messages import service_address
 from deckr.services import (
+    ResourceServiceClient,
     ServiceBackendStatus,
     ServiceDescriptor,
     ServiceExchangePattern,
@@ -26,6 +27,7 @@ from deckr.services import (
     ServiceViewRef,
     ServiceViewWriter,
     SharedResourceSubscriptionManager,
+    service_reply,
 )
 
 
@@ -645,6 +647,206 @@ async def test_shared_resource_subscription_slow_session_resnapshots_after_overf
     } == set(range(257))
 
     await session.aclose()
+
+
+@asynccontextmanager
+async def _scope_manager(request):
+    async with anyio.create_task_group() as tg:
+        leases = []
+
+        @asynccontextmanager
+        async def use(descriptor, *, timeout_seconds):
+            lease = _lease(descriptor, sequence=len(leases) + 1)
+            _bind_fake_managed_service(lease, services)
+            leases.append(lease)
+            try:
+                yield lease
+            finally:
+                lease.closed = True
+
+        async def watch_view(lease, view):
+            yield {"contract": lease.contract.contract_id, "key": view.key}
+            await anyio.sleep_forever()
+
+        services = SimpleNamespace(
+            _task_group=tg,
+            descriptor=AsyncMock(return_value=_descriptor()),
+            use=use,
+            request=request,
+            watch_view=watch_view,
+        )
+        client = ResourceServiceClient(
+            services,
+            protocol=SimpleNamespace(),
+            family="zones",
+            scope_operation="setZoneScope",
+            scope_parameter="zones",
+            resource_parameter="zone",
+            subscriber_prefix="demo",
+        )
+        services.set_resources = lambda lease, zones: client._set_resources(
+            lease, "demo", zones
+        )
+        manager = _manager(services, replacement=True)
+        try:
+            yield manager, leases
+        finally:
+            await manager.aclose()
+
+
+def _scope_rejection(code="unknown_resource"):
+    return service_reply(
+        _ok_reply("setZoneScope"),
+        status=ServiceMessageStatus.REJECTED,
+        code=code,
+        message="Scope rejected",
+        diagnostics={"zone": "Missing"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_rejected_scope_waits_for_a_different_union_and_blocks_commands():
+    request = AsyncMock(
+        side_effect=[
+            _scope_rejection(),
+            _ok_reply("setZoneScope"),
+            _ok_reply("setZoneScope"),
+        ]
+    )
+    async with _scope_manager(request) as (manager, leases):
+        first = await manager.open_session({"Missing"})
+        error = await _next_state(first, ServiceSubscriptionState.UNAVAILABLE)
+        assert error.error.code == "unknown_resource"
+        assert error.diagnostics == {"zone": "Missing"}
+        other = await manager.open_session({"Missing"})
+        await _next_state(other, ServiceSubscriptionState.UNAVAILABLE)
+        await other.aclose()
+        assert (
+            await manager.request_on_active_lease("play", required_resource="Missing")
+            is None
+        )
+        await anyio.sleep(0.15)
+        request.assert_awaited_once()
+        await first.set({"Kitchen"})
+        await _next_state(first, ServiceSubscriptionState.READY)
+        assert len(leases) == 1
+        await first.aclose()
+        await _wait_until(lambda: leases[0].closed)
+        assert [c.args[2]["zones"] for c in request.await_args_list] == [
+            ["Missing"],
+            ["Kitchen"],
+            [],
+        ]
+
+
+@pytest.mark.asyncio
+async def test_rejected_replacement_preserves_accepted_resources_and_releases_drops():
+    async def request(lease, operation, params, **kwargs):
+        scopes.append(params["zones"])
+        if "Missing" in params["zones"]:
+            return _scope_rejection()
+        return _ok_reply(operation)
+
+    scopes = []
+    async with _scope_manager(request) as (manager, leases):
+        first = await manager.open_session({"Kitchen"})
+        await _next_state(first, ServiceSubscriptionState.READY)
+        second = await manager.open_session({"Bedroom"})
+        await _next_state(second, ServiceSubscriptionState.READY)
+        await second.set({"Missing"})
+        await _next_state(second, ServiceSubscriptionState.UNAVAILABLE)
+        assert scopes == [
+            ["Kitchen"],
+            ["Bedroom", "Kitchen"],
+            ["Kitchen", "Missing"],
+            ["Kitchen"],
+        ]
+        assert (
+            await _next_state(first, ServiceSubscriptionState.READY)
+        ).resource == "Kitchen"
+        assert len(leases) == 1
+        await second.aclose()
+        await first.aclose()
+
+
+@pytest.mark.asyncio
+async def test_refused_removal_releases_old_scope_by_closing_the_agreement():
+    request = AsyncMock(
+        side_effect=[
+            _ok_reply("setZoneScope"),
+            _scope_rejection("removal_refused"),
+            _ok_reply("setZoneScope"),
+            _ok_reply("setZoneScope"),
+        ]
+    )
+    async with _scope_manager(request) as (manager, leases):
+        session = await manager.open_session({"Kitchen", "Bedroom"})
+        await _next_state(session, ServiceSubscriptionState.READY)
+        await session.set({"Kitchen"})
+        await _next_payload(
+            session,
+            {"contract": "contract-2", "key": "service/demo-home/zones/Kitchen"},
+        )
+        assert leases[0].closed
+        assert [c.args[2]["zones"] for c in request.await_args_list] == [
+            ["Bedroom", "Kitchen"],
+            ["Kitchen"],
+            ["Kitchen"],
+        ]
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scope_correction_during_rejected_request_is_observed():
+    started, release = anyio.Event(), anyio.Event()
+
+    async def request(lease, operation, params, **kwargs):
+        if params["zones"] == ["Missing"]:
+            started.set()
+            await release.wait()
+            return _scope_rejection()
+        return _ok_reply(operation)
+
+    async with _scope_manager(request) as (manager, leases):
+        session = await manager.open_session({"Missing"})
+        with anyio.fail_after(1):
+            await started.wait()
+        await session.set({"Kitchen"})
+        release.set()
+        await _next_state(session, ServiceSubscriptionState.READY)
+        assert len(leases) == 1
+        await session.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["monitor", "reply", "unavailable"])
+async def test_retry_after_authority_loss_or_transient_scope_failure(failure):
+    if failure == "unavailable":
+        first = service_reply(
+            _ok_reply("setZoneScope"),
+            status=ServiceMessageStatus.UNAVAILABLE,
+            code="backend_unavailable",
+            message="Try again",
+        )
+    else:
+        first = _scope_rejection(
+            "contract_cancelled" if failure == "reply" else "unknown_resource"
+        )
+    request = AsyncMock(
+        side_effect=[first, _ok_reply("setZoneScope"), _ok_reply("setZoneScope")]
+    )
+    async with _scope_manager(request) as (manager, leases):
+        session = await manager.open_session({"Kitchen"})
+        if failure == "monitor":
+            await _next_state(session, ServiceSubscriptionState.UNAVAILABLE)
+            leases[0].require_authority.side_effect = ServiceUnavailable(
+                "contract_cancelled", "cancelled"
+            )
+        ready = await _next_state(session, ServiceSubscriptionState.READY)
+        assert ready.payload["contract"] == "contract-2"
+        assert leases[0].closed
+        assert len(leases) == 2
+        await session.aclose()
 
 
 async def _next_state(
