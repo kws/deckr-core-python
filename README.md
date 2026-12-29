@@ -261,6 +261,14 @@ Owner bootstrap preserves healthy participation from other runtimes or sessions;
 a different session or a missing local registry entry is not proof of failure.
 Managed service view streams terminate on revocation even while idle.
 
+`Deckr.open_service_view_store(name)` and the matching component context
+method share one retained view watch per runtime and store name. The last
+borrower releases it. Writers can use `put(..., skip_unchanged=True)` when
+reconciling a non-expiring view. After the authority check, a matching
+observation of the entire fenced JSON value returns its existing revision
+without a broker read or write. Serialize reconciliation for each key.
+Ordinary puts, revision checks and TTL refreshes keep their exact semantics.
+
 Import the hardware package directly as `deckr.hardware`.
 
 Real-broker tests are enabled by `uv sync --extra supervised-nats`, or by setting
@@ -279,6 +287,10 @@ deletion markers, so concurrent processes cannot observe an intermediate policy.
 Explicit lists read values from one owned snapshot consumer and delete it before
 returning, including cancellation cleanup. They do not list keys and then fetch
 every value separately.
+
+Ephemeral KV watches keep JetStream delivery and acknowledgement state in
+memory. Stream storage stays unchanged. Each replacement watch replays a fresh
+snapshot from the stream.
 
 KV watches bound outstanding broker deliveries to their configured buffer size
 and acknowledge each record when the reader consumes it. Large initial snapshots

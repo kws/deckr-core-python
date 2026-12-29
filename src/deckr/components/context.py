@@ -10,7 +10,12 @@ from typing import (
 
 if TYPE_CHECKING:
     from deckr.hardware import DeckrHardware, DeviceDescriptor, HardwareManagerContext
-    from deckr.services import ServiceBackendStatus, ServiceProtocol, ServiceProvider
+    from deckr.services import (
+        ServiceBackendStatus,
+        ServiceProtocol,
+        ServiceProvider,
+        ServiceViewStore,
+    )
 
 
 from collections.abc import Callable, Mapping
@@ -59,6 +64,9 @@ class ComponentContext:
     endpoint_for: ComponentEndpointOpener | None = None
     hardware_for: Callable[[EndpointSession], DeckrHardware] | None = None
     hardware_manager_for: Callable[..., HardwareManagerContext] | None = None
+    service_view_store_for: (
+        Callable[[str], AbstractAsyncContextManager[ServiceViewStore]] | None
+    ) = None
 
     def require_lane(self, name: str) -> Lane:
         return self.lanes.require(name)
@@ -162,6 +170,15 @@ class ComponentContext:
             command_handler=command_handler,
             reset_handler=reset_handler,
         )
+
+    def open_service_view_store(
+        self, store_name: str
+    ) -> AbstractAsyncContextManager[ServiceViewStore]:
+        if store_name in RESERVED_AUTHORITY_BUCKET_POLICIES:
+            raise ValueError(f"KV bucket {store_name!r} is reserved for authority")
+        if self.service_view_store_for is None:
+            raise RuntimeError("Deckr component context does not provide service views")
+        return self.service_view_store_for(store_name)
 
     def kv_bucket(self, policy: KvBucketPolicy) -> Any:
         if policy.bucket in RESERVED_AUTHORITY_BUCKET_POLICIES:

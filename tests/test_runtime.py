@@ -59,6 +59,41 @@ async def test_deckr_exit_closes_message_bus_in_cancelled_scope() -> None:
 
 
 @pytest.mark.asyncio
+async def test_service_view_watch_is_shared_only_within_a_running_host() -> None:
+    async with mock_deckr() as host, mock_deckr() as other:
+        with pytest.raises(ValueError, match="reserved"):
+            async with host.open_service_view_store(DEFAULT_CONCORD_TOKEN_BUCKET_NAME):
+                pytest.fail("authority buckets must not be opened as views")
+        async with host.open_service_view_store("views") as first:
+            bucket = host._message_bus.kv_buckets["views"]
+            async with (
+                host.open_service_view_store("views") as second,
+                other.open_service_view_store("views") as separate,
+            ):
+                assert first is second
+                assert separate is not first
+                assert bucket.active_watch_count == 1
+            assert first.is_current()
+            assert bucket.active_watch_count == 1
+        assert bucket.active_watch_count == 0
+        async with host.open_service_view_store("views") as fresh:
+            assert fresh is not first
+            assert bucket.watch_count == 2
+        assert bucket.active_watch_count == 0
+
+
+@pytest.mark.asyncio
+async def test_host_cancellation_releases_the_shared_watch() -> None:
+    with anyio.CancelScope() as scope:
+        async with mock_deckr() as host, host.open_service_view_store("views"):
+            bucket = host._message_bus.kv_buckets["views"]
+            assert bucket.active_watch_count == 1
+            scope.cancel()
+            await anyio.sleep(0)
+    assert bucket.active_watch_count == 0
+
+
+@pytest.mark.asyncio
 async def test_normal_deckr_opens_only_runtime_authority_stores() -> None:
     deckr = mock_deckr()
     buckets = deckr._message_bus.kv_buckets  # noqa: SLF001

@@ -79,6 +79,7 @@ class ManagedServiceViewAccess:
         *,
         revision: int | None = None,
         ttl: float | None = None,
+        skip_unchanged: bool = False,
     ) -> ServiceViewEntry:
         return await self._store.put(
             view=view,
@@ -86,6 +87,7 @@ class ManagedServiceViewAccess:
             context=self._require_write_context(),
             revision=revision,
             ttl=ttl,
+            skip_unchanged=skip_unchanged,
             require_authority=self._require_authority,
         )
 

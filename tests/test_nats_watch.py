@@ -146,6 +146,7 @@ async def test_delivery_is_acknowledged_only_when_reader_releases_capacity(outco
 
     try:
         await stream.start()
+        assert js.config.mem_storage is True
         assert js.config.ack_policy == "explicit"
         assert js.config.max_ack_pending == 1
         # Start with a nonempty replay. Its final delivery and barrier must fit

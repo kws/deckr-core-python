@@ -67,6 +67,8 @@ class NatsKvWatch(anyio.abc.ObjectReceiveStream[KvChange | KvWatchBarrier]):
             deliver_subject=inbox,
             filter_subject=self._subject_prefix + pattern,
             deliver_policy=DeliverPolicy.LAST_PER_SUBJECT,
+            # A replacement watch always replays the KV stream from scratch.
+            mem_storage=True,
             # Bound replay at the broker, not just in the local queues. An
             # unacknowledged push consumer can overflow on every retry when a
             # snapshot is larger than those queues.

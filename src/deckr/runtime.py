@@ -15,6 +15,7 @@ if TYPE_CHECKING:
         ServiceBackendStatus,
         ServiceProtocol,
         ServiceProvider,
+        ServiceViewStore,
     )
 
 from deckr.beacon import BEACON_ADVERTISEMENT_STORE_POLICY, Beacon
@@ -79,6 +80,7 @@ class Deckr:
         self._beacon: Beacon | None = None
         self._concord: Concord | None = None
         self._hardware: HardwareRuntime | None = None
+        self._service_view_stores: dict[str, tuple[ServiceViewStore, int]] = {}
 
     @property
     def lane_contracts(self) -> MessageContractRegistry:
@@ -196,6 +198,42 @@ class Deckr:
         self,
     ) -> ConcordMaintenanceStores[JsonKvBucket]:
         return concord_maintenance_stores(self._raw_kv_bucket)
+
+    @asynccontextmanager
+    async def open_service_view_store(
+        self, store_name: str
+    ) -> AsyncIterator[ServiceViewStore]:
+        """Share a retained service view watch until the last component exits."""
+        from deckr.services import ServiceViewStore
+
+        if self._task_group is None:
+            raise RuntimeError("Deckr runtime is not running")
+        # Acquire and release without a checkpoint. Only teardown needs to
+        # await, after removing the last reference from the running host.
+        shared = self._service_view_stores.get(store_name)
+        if shared is None:
+            policy = KvBucketPolicy(
+                bucket=store_name,
+                ttl_seconds=None,
+                description=f"Deckr service view {store_name}",
+            )
+            store = ServiceViewStore(bucket=self.kv_bucket(policy))
+            store.start(self._task_group)
+            users = 0
+        else:
+            store, users = shared
+        self._service_view_stores[store_name] = (store, users + 1)
+        try:
+            await store.wait_current()
+            yield store
+        finally:
+            _, users = self._service_view_stores[store_name]
+            if users > 1:
+                self._service_view_stores[store_name] = (store, users - 1)
+            else:
+                del self._service_view_stores[store_name]
+                with anyio.CancelScope(shield=True):
+                    await store.aclose()
 
     @asynccontextmanager
     async def services(

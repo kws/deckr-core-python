@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -1063,6 +1064,97 @@ async def test_service_view_store_ignores_old_fenced_entries() -> None:
         )
         assert await view_store.get(_view_read_context(lease), view_ref) == current
         tg.cancel_scope.cancel()
+
+
+@pytest.mark.asyncio
+async def test_reconciled_view_uses_current_fenced_json_and_checks_authority() -> None:
+    _, lease, view = await _service_view_context()
+    raw = MemoryJsonKvBucket(bucket=view.store_name)
+    store = ServiceViewStore(bucket=raw)
+    context = _service_view_write_context(lease)
+    payload = {"enabled": True, "labels": ["one", "two"]}
+
+    async def revoked():
+        raise RuntimeError("authority lost")
+
+    async with anyio.create_task_group() as tg:
+        store.start(tg)
+        first = await store.put(view=view, context=context, payload=payload)
+        same = await store.put(
+            view=view,
+            context=context,
+            payload=dict(reversed(payload.items())),
+            skip_unchanged=True,
+        )
+        assert same == first
+        with pytest.raises(RuntimeError, match="authority lost"):
+            await store.put(
+                view=view,
+                context=context,
+                payload=payload,
+                skip_unchanged=True,
+                require_authority=revoked,
+            )
+        assert raw.mutation_count == 1
+        changed = await store.put(
+            view=view,
+            context=context,
+            payload={**payload, "enabled": 1},
+            skip_unchanged=True,
+        )
+        assert changed.revision > first.revision
+        # A foreign session's observation cannot satisfy this writer's fence.
+        bad = await raw.put(
+            first.storage_key, {**first.value, "serviceSessionId": "old"}
+        )
+        await store._observe_write(first.storage_key, bad.revision)
+        repaired = await store.put(
+            view=view, context=context, payload=payload, skip_unchanged=True
+        )
+        assert repaired.value == first.value
+        assert repaired.revision > bad.revision
+        successor = await store.put(
+            view=view,
+            context=replace(
+                context,
+                contract=ContractPointer(
+                    contractId=context.contract.contract_id, generation=2
+                ),
+            ),
+            payload=payload,
+            skip_unchanged=True,
+        )
+        assert successor.storage_key != first.storage_key
+        assert raw.mutation_count == 5
+        await store.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_preserves_exact_writes_cas_and_expiry() -> None:
+    _, lease, view = await _service_view_context()
+    context = _service_view_write_context(lease)
+    args = dict(view=view, context=context, payload={"state": "ON"})
+    async with anyio.create_task_group() as tg:
+        raw = MemoryJsonKvBucket(bucket=view.store_name)
+        store = ServiceViewStore(bucket=raw)
+        store.start(tg)
+        first = await store.put(**args)
+        second = await store.put(**args)
+        assert second.revision > first.revision
+        with pytest.raises(KvConflict):
+            await store.put(**args, revision=first.revision, skip_unchanged=True)
+        third = await store.put(**args, revision=second.revision, skip_unchanged=True)
+        assert third.revision > second.revision
+        await store.aclose()
+
+        expiring = MemoryJsonKvBucket(bucket=view.store_name, ttl_seconds=60)
+        store = ServiceViewStore(bucket=expiring)
+        store.start(tg)
+        await store.put(**args)
+        await store.put(**args, skip_unchanged=True)
+        await store.put(**args, ttl=30, skip_unchanged=True)
+        assert expiring.mutation_count == 3
+        await store.aclose()
 
 
 @pytest.mark.asyncio

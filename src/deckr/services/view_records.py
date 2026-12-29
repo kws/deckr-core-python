@@ -92,13 +92,17 @@ def _fenced_payload(
     )
 
 
-def _payload_hash(payload: Mapping[str, Any]) -> str:
-    value = json.dumps(
+def _payload_json(payload: Mapping[str, Any]) -> str:
+    return json.dumps(
         thaw_json(payload),
         sort_keys=True,
         separators=(",", ":"),
         default=str,
     )
+
+
+def _payload_hash(payload: Mapping[str, Any]) -> str:
+    value = _payload_json(payload)
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:_HASH_SIZE]
 
 

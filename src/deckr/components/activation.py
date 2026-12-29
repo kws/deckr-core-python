@@ -140,6 +140,7 @@ async def _activate_component_plan(
             beacon=beacon,
             concord=concord,
             kv_bucket_for=deckr.kv_bucket,
+            service_view_store_for=deckr.open_service_view_store,
             _concord_maintenance_stores_for=(
                 deckr._concord_maintenance_stores  # noqa: SLF001
                 if spec.component_id == CONCORD_REAPER_COMPONENT_ID

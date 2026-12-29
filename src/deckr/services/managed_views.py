@@ -90,6 +90,7 @@ class _ServiceManagedServiceViewAccess(ManagedServiceViewAccess):
         *,
         revision: int | None = None,
         ttl: float | None = None,
+        skip_unchanged: bool = False,
     ) -> ServiceViewEntry:
         context = await self._context()
         return await self._store.put(
@@ -98,6 +99,7 @@ class _ServiceManagedServiceViewAccess(ManagedServiceViewAccess):
             context=context.view_write_context(),
             revision=revision,
             ttl=ttl,
+            skip_unchanged=skip_unchanged,
             require_authority=self._context,
         )
 
@@ -187,9 +189,12 @@ class _LeaseManagedServiceViewAccess(ManagedServiceViewAccess):
         *,
         revision: int | None = None,
         ttl: float | None = None,
+        skip_unchanged: bool = False,
     ) -> ServiceViewEntry:
         await self._lease.require_authority()
-        return await super().put(view, payload, revision=revision, ttl=ttl)
+        return await super().put(
+            view, payload, revision=revision, ttl=ttl, skip_unchanged=skip_unchanged
+        )
 
     async def update(
         self,

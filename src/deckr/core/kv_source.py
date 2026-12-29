@@ -147,9 +147,12 @@ class KvMaterializedSource:
                 await self._watch_loop()
         finally:
             self._cancel_scope = None
-            await self._set_status(KvViewStatus.CLOSED)
-            await self._broadcaster.aclose()
-            self._closed_event.set()
+            # Host cancellation can reach the source before its final borrower
+            # calls aclose(). Finish teardown and release that waiter either way.
+            with anyio.CancelScope(shield=True):
+                await self._set_status(KvViewStatus.CLOSED)
+                await self._broadcaster.aclose()
+                self._closed_event.set()
 
     def is_ready(self) -> bool:
         return self._ready.is_set()

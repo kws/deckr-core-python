@@ -128,6 +128,8 @@ async def test_large_replay_and_slow_reader_use_bounded_broker_backpressure(tmp_
             # at the configured window, without losing data or continuity.
             await anyio.sleep(2)
             info = await js.consumer_info("KV_large_replay", changes._consumer)
+            assert info.config.mem_storage is True
+            assert (await js.stream_info("KV_large_replay")).config.storage == "file"
             assert info.num_ack_pending == 8
             assert info.delivered.consumer_seq == 8
             with anyio.fail_after(10):

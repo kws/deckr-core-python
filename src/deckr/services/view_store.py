@@ -32,6 +32,7 @@ from deckr.services.view_records import (
     _is_materialized_bucket,
     _parse_service_view_entry,
     _payload_hash,
+    _payload_json,
     _read_fence,
     _service_view_entry_from_kv,
     _ServiceViewLeaseFence,
@@ -128,15 +129,38 @@ class ServiceViewStore:
         context: ServiceViewWriteContext,
         revision: int | None = None,
         ttl: float | None = None,
+        skip_unchanged: bool = False,
         require_authority: AuthorityCheck | None = None,
     ) -> ServiceViewEntry:
+        """Optionally reconcile a retained view against its current observation.
+
+        Conditional writes and expiry refreshes always reach the exact store.
+        Callers reconciling the same key must serialize their publications.
+        """
         self._assert_write_authorized(context, view)
+        reconcile = (
+            skip_unchanged
+            and self._started
+            and revision is None
+            and ttl is None
+            and await self._bucket.ttl_seconds() is None
+        )
         if self._started:
             await self.wait_current()
         if require_authority is not None:
             await require_authority()
         storage_key = _storage_key(view.key, context.contract)
         value = _fenced_payload(payload, view_key=view.key, context=context)
+        if reconcile and self.is_current():
+            observed = self._entries.get(storage_key)
+            # The projection can lag the underlying watch during recovery.
+            # Compare full JSON including the fence (Python equates True and 1).
+            if (
+                observed is not None
+                and observed.revision == self._bucket.revision_cached(storage_key)
+                and _payload_json(observed.value) == _payload_json(value)
+            ):
+                return observed
         entry = (
             await self._exact.put(storage_key, value, ttl=ttl)
             if revision is None
